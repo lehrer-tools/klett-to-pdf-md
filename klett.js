@@ -6,14 +6,14 @@
  * extracts page text from search.xml, and exports supplementary materials
  * (Kopiervorlagen, Lösungen, Tafelbilder).
  *
- * Usage: node bin/klett [--output <dir>] [--book <dua-id>]
+ * Usage: node klett.js [--output <dir>] [--book <book-id>]
  *                       [--no-materials] [--force]
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, copyFileSync, statSync } from "node:fs";
 import { join, resolve, basename } from "node:path";
 import { homedir } from "node:os";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 // -- Path to Klett Lernen app data --
 function findKlettBase() {
@@ -33,29 +33,51 @@ function findKlettBase() {
         ]
       : []; // Linux: unbekannt
 
-  // Windows Store (UWP): suche in Packages nach Klett
+  // Existing Windows Store candidates.
   if (process.platform === "win32") {
     const packagesDir = join(
       process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Packages");
-    if (existsSync(packagesDir)) {
-      for (const entry of readdirSync(packagesDir)) {
-        if (entry.toLowerCase().includes("klett")) {
-          const localState = join(packagesDir, entry, "LocalState", "Klett", "klett_lernen");
-          if (existsSync(localState)) candidates.unshift(localState);
-          const localCache = join(packagesDir, entry, "LocalCache", "Klett", "klett_lernen");
-          if (existsSync(localCache)) candidates.unshift(localCache);
-        }
+    let entries = [];
+    try {
+      if (existsSync(packagesDir) && statSync(packagesDir).isDirectory()) {
+        entries = readdirSync(packagesDir, { withFileTypes: true });
+      }
+    } catch (error) {
+      console.error(`Speicherort nicht lesbar: ${packagesDir}: ${error.message}`);
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && entry.name.toLowerCase().includes("klett")) {
+        const localState = join(packagesDir, entry.name, "LocalState", "Klett", "klett_lernen");
+        if (existsSync(localState)) candidates.unshift(localState);
+        const localCache = join(packagesDir, entry.name, "LocalCache", "Klett", "klett_lernen");
+        if (existsSync(localCache)) candidates.unshift(localCache);
       }
     }
   }
 
+  const recognized = [];
+  const populated = [];
+  for (const p of candidates) {
+    try {
+      const books = findDuas(p);
+      if (books.some((book) => hasBookFiles(book.path))) return p;
+      if (books.length) recognized.push(p);
+      const duasDir = join(p, "duas");
+      if (existsSync(duasDir) && statSync(duasDir).isDirectory() &&
+          readdirSync(duasDir, { withFileTypes: true }).some((entry) => entry.isDirectory())) {
+        populated.push(p);
+      }
+    } catch (error) {
+      console.error(`Speicherort nicht lesbar: ${p}: ${error.message}`);
+    }
+  }
+  console.error("Geprüfte Speicherorte:\n" + candidates.map((p) => `  ${join(p, "duas")}`).join("\n"));
+  if (recognized.length || populated.length) return (recognized[0] || populated[0]);
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
   return candidates[0]; // Return first candidate for error message
 }
-
-const KLETT_BASE = findKlettBase();
 
 // -- Decode hex-encoded JSON files (.dat) --
 function readHexJson(filePath) {
@@ -65,13 +87,19 @@ function readHexJson(filePath) {
 }
 
 // -- Find all user UUIDs (subdirectories with .dat files) --
-function findUserDirs() {
+function findUserDirs(base) {
   const dirs = [];
-  for (const entry of readdirSync(KLETT_BASE, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(base, { withFileTypes: true });
+  } catch { return dirs; }
+  for (const entry of entries) {
     if (entry.name === "duas" || !entry.isDirectory()) continue;
-    const full = join(KLETT_BASE, entry.name);
-    const hasUserDat = readdirSync(full).some((f) => f.startsWith("userOfflineDua"));
-    if (hasUserDat) dirs.push(full);
+    const full = join(base, entry.name);
+    try {
+      const hasUserDat = readdirSync(full).some((f) => f.startsWith("userOfflineDua"));
+      if (hasUserDat) dirs.push(full);
+    } catch { /* Optional catalog directory is unreadable. */ }
   }
   return dirs;
 }
@@ -82,24 +110,37 @@ function loadProducts(userDir) {
     const p = join(userDir, name);
     if (existsSync(p)) {
       try {
-        return readHexJson(p);
+        const products = readHexJson(p);
+        if (Array.isArray(products)) {
+          return products.filter((product) => product && typeof product === "object" && !Array.isArray(product));
+        }
       } catch { /* try next */ }
     }
   }
   return [];
 }
 
-// -- Find DUA content directories --
-function findDuas() {
-  const duasDir = join(KLETT_BASE, "duas");
-  if (!existsSync(duasDir)) return [];
+// -- Find book content directories --
+function findDuas(base, reportSkipped = false) {
+  const duasDir = join(base, "duas");
+  if (!existsSync(duasDir) || !statSync(duasDir).isDirectory()) return [];
 
   const results = [];
   for (const entry of readdirSync(duasDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("DUA-")) continue;
+    if (!entry.isDirectory()) continue;
     const duaPath = join(duasDir, entry.name);
     const produktXml = join(duaPath, "produkt.xml");
-    if (!existsSync(produktXml)) continue;
+    const pagesDir = join(duaPath, "content", "pages");
+    try {
+      if (!(existsSync(produktXml) && statSync(produktXml).isFile()) && !findEpaperDir(duaPath) &&
+          !(existsSync(pagesDir) && statSync(pagesDir).isDirectory())) {
+        if (reportSkipped) console.error(`Nicht erkannt (keine unterstützten Dateien): ${duaPath}`);
+        continue;
+      }
+    } catch (error) {
+      if (reportSkipped) console.error(`Nicht lesbar: ${duaPath}: ${error.message}`);
+      continue;
+    }
     results.push({ id: entry.name, path: duaPath, produktXml });
   }
   return results;
@@ -107,7 +148,11 @@ function findDuas() {
 
 // -- Parse produkt.xml for metadata --
 function parseProduktXml(xmlPath) {
-  const text = readFileSync(xmlPath, "utf8");
+  let text;
+  try {
+    if (!existsSync(xmlPath) || !statSync(xmlPath).isFile()) return {};
+    text = readFileSync(xmlPath, "utf8");
+  } catch { return {}; }
   const get = (tag) => {
     const m = text.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
     return m ? m[1].trim() : "";
@@ -121,17 +166,67 @@ function parseProduktXml(xmlPath) {
   };
 }
 
+function bookTitle(dua, productMap) {
+  const title = productMap[dua.id]?.titel;
+  if (typeof title === "string" && title.trim()) return title;
+  const meta = parseProduktXml(dua.produktXml);
+  return meta.subtitle || meta.title || dua.id;
+}
+
 // -- Find the ePaper directory inside a DUA (contains epaper.pdf + search.xml) --
 function findEpaperDir(duaPath) {
   const mediaDir = join(duaPath, "content", "media");
-  if (!existsSync(mediaDir)) return null;
+  if (!existsSync(mediaDir) || !statSync(mediaDir).isDirectory()) return null;
 
   for (const entry of readdirSync(mediaDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const candidate = join(mediaDir, entry.name);
-    if (existsSync(join(candidate, "epaper.pdf"))) return candidate;
+    const pdfPath = join(candidate, "epaper.pdf");
+    if (existsSync(pdfPath) && statSync(pdfPath).isFile()) return candidate;
   }
   return null;
+}
+
+function hasBookFiles(bookPath) {
+  try {
+    if (findEpaperDir(bookPath)) return true;
+    const pagesDir = join(bookPath, "content", "pages");
+    return existsSync(pagesDir) && statSync(pagesDir).isDirectory() &&
+      readdirSync(pagesDir, { withFileTypes: true }).some((page) => {
+        const imagePath = join(pagesDir, page.name, "Scale2.png");
+        return page.isDirectory() && /^page_\d+$/i.test(page.name) &&
+          existsSync(imagePath) && statSync(imagePath).isFile();
+      });
+  } catch { return false; }
+}
+
+function findPageImages(bookPath) {
+  const pagesDir = join(bookPath, "content", "pages");
+  if (!existsSync(pagesDir)) return [];
+  const pages = [];
+  for (const entry of readdirSync(pagesDir, { withFileTypes: true })) {
+    const match = /^page_(\d+)$/i.exec(entry.name);
+    if (!match || !entry.isDirectory()) continue;
+    const imagePath = join(pagesDir, entry.name, "Scale2.png");
+    if (!existsSync(imagePath) || !statSync(imagePath).isFile()) {
+      throw new Error(`Seitenbild fehlt: ${imagePath}`);
+    }
+    pages.push({ number: Number(match[1]), path: imagePath });
+  }
+  return pages.sort((a, b) => a.number - b.number).map((page) => page.path);
+}
+
+async function exportPageImages(images, outputPath) {
+  const { PDFDocument } = await import("pdf-lib");
+  const pdf = await PDFDocument.create();
+  for (const imagePath of images) {
+    const image = await pdf.embedPng(readFileSync(imagePath));
+    const width = image.width * 72 / 100;
+    const height = image.height * 72 / 100;
+    const page = pdf.addPage([width, height]);
+    page.drawImage(image, { x: 0, y: 0, width, height });
+  }
+  writeFileSync(outputPath, await pdf.save());
 }
 
 // -- Extract page texts from search.xml --
@@ -182,7 +277,7 @@ function listMaterials(duaPath, epaperDirName) {
 function docxToText(docxPath) {
   try {
     if (process.platform === "darwin") {
-      return execSync(`textutil -convert txt -stdout ${JSON.stringify(docxPath)}`, {
+      return execFileSync("textutil", ["-convert", "txt", "-encoding", "UTF-8", "-stdout", docxPath], {
         encoding: "utf8",
         timeout: 10000,
       });
@@ -190,18 +285,31 @@ function docxToText(docxPath) {
     if (process.platform === "win32") {
       // Use PowerShell + Word COM object
       const ps = `
-        $word = New-Object -ComObject Word.Application
-        $word.Visible = $false
-        $doc = $word.Documents.Open('${docxPath.replace(/'/g, "''")}')
-        $doc.Content.Text
-        $doc.Close($false)
-        $word.Quit()
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $ErrorActionPreference = 'Stop'
+        $word = $null
+        $doc = $null
+        try {
+          $word = New-Object -ComObject Word.Application
+          $word.Visible = $false
+          $doc = $word.Documents.Open($env:KLETT_DOCX_PATH)
+          $doc.Content.Text
+        } finally {
+          try {
+            if ($null -ne $doc) { $doc.Close($false) }
+          } finally {
+            if ($null -ne $word) {
+              $word.Quit()
+              [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null
+            }
+          }
+        }
       `.trim();
-      return execSync(`powershell -NoProfile -Command "${ps.replace(/"/g, '\\"')}"`, {
+      return execFileSync("powershell", ["-NoProfile", "-Command", ps], {
         encoding: "utf8",
         timeout: 30000,
-      });
+        env: { ...process.env, KLETT_DOCX_PATH: docxPath },
+      }).replace(/\r\n?/g, "\n");
     }
   } catch { /* conversion failed */ }
   return null;
@@ -236,8 +344,19 @@ function parseTbiXml(xmlPath) {
 }
 
 // -- Main --
-function main() {
+async function main() {
   const args = process.argv.slice(2);
+  for (const option of ["--book", "--output"]) {
+    if (args.includes(option)) {
+      const value = args[args.indexOf(option) + 1];
+      if (!value || value.startsWith("--")) {
+        console.error(`Option ${option} benötigt einen Wert.`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+  }
+  const KLETT_BASE = findKlettBase();
   const force = args.includes("--force");
   const markdown = args.includes("--markdown");
   const noMaterials = args.includes("--no-materials");
@@ -257,164 +376,186 @@ function main() {
   mkdirSync(outputDir, { recursive: true });
 
   // Load product catalog for book titles
-  const userDirs = findUserDirs();
+  const userDirs = findUserDirs(KLETT_BASE);
   let productCatalog = [];
   for (const dir of userDirs) {
     productCatalog.push(...loadProducts(dir));
   }
 
-  const productMap = {};
+  const productMap = Object.create(null);
   for (const p of productCatalog) {
-    productMap[p.id || p.dienst_id] = p;
+    const productId = p.id || p.dienst_id;
+    if (typeof productId === "string") productMap[productId] = p;
   }
 
-  // Find all DUAs
-  const duas = findDuas();
+  // Find all books
+  let duas = findDuas(KLETT_BASE, true);
   if (duas.length === 0) {
-    console.error("Keine heruntergeladenen Bücher gefunden.");
+    console.error("Keine unterstützten Buchdateien gefunden unter:", join(KLETT_BASE, "duas"));
+    console.error("Erwartet unter duas/<ID>/: content/media/*/epaper.pdf oder content/pages/page_*/Scale2.png. produkt.xml enthält nur Metadaten.");
     process.exit(1);
   }
+  if (bookFilter) {
+    duas = duas.filter((dua) => dua.id === bookFilter);
+    if (!duas.length) {
+      console.error(`Buch ${bookFilter} nicht erkannt unter: ${join(KLETT_BASE, "duas")}`);
+      process.exit(1);
+    }
+  }
 
+  console.log(`Klett-Daten: ${KLETT_BASE}`);
   console.log("Gefundene Bücher:");
   for (const dua of duas) {
-    const meta = parseProduktXml(dua.produktXml);
-    const product = productMap[dua.id];
-    const title = product?.titel || meta.subtitle || meta.title;
+    const title = bookTitle(dua, productMap);
     console.log(`  ${title} (${dua.id})`);
   }
 
+  let hadErrors = false;
   for (const dua of duas) {
-    if (bookFilter && dua.id !== bookFilter) continue;
+    try {
+      const title = bookTitle(dua, productMap);
 
-    const meta = parseProduktXml(dua.produktXml);
-    const product = productMap[dua.id];
-    const title = product?.titel || meta.subtitle || meta.title || dua.id;
+      console.log(`\n${title}:`);
 
-    console.log(`\n${title}:`);
+      // Output directory for this book
+      const baseName = title.replace(/[\/\\:*?"<>|]/g, "-");
+      const dirName = `${baseName} (${dua.id})`;
+      const bookDir = join(outputDir, dirName);
 
-    // Output directory for this book
-    const baseName = title.replace(/[\/\\:*?"<>|]/g, "-");
-    const dirName = `${baseName} (${dua.id})`;
-    const bookDir = join(outputDir, dirName);
+      const epaperDir = findEpaperDir(dua.path);
+      const pageImages = epaperDir ? [] : findPageImages(dua.path);
+      const completedPath = join(bookDir, `${baseName}.${pageImages.length ? "pdf" : markdown ? "md" : "txt"}`);
+      if (!force && existsSync(completedPath)) {
+        console.log("  Bereits vorhanden, überspringe. (--force zum Überschreiben)");
+        continue;
+      }
 
-    if (!force && existsSync(join(bookDir, `${baseName}.${markdown ? "md" : "txt"}`))) {
-      console.log("  Bereits vorhanden, überspringe. (--force zum Überschreiben)");
-      continue;
-    }
+      mkdirSync(bookDir, { recursive: true });
 
-    mkdirSync(bookDir, { recursive: true });
+      // Copy ePaper PDF
+      if (epaperDir) {
+        const srcPdf = join(epaperDir, "epaper.pdf");
+        const destPdf = join(bookDir, `${baseName}.pdf`);
+        copyFileSync(srcPdf, destPdf);
+        const sizeMB = (readFileSync(srcPdf).length / 1024 / 1024).toFixed(1);
+        console.log(`  PDF kopiert: ${sizeMB} MB -> ${destPdf}`);
 
-    // Find ePaper directory
-    const epaperDir = findEpaperDir(dua.path);
+        // Extract text from search.xml
+        const searchXml = join(epaperDir, "content", "search.xml");
+        if (existsSync(searchXml)) {
+          const pages = extractSearchText(searchXml);
+          const nonEmpty = pages.filter((p) => p.text);
+          console.log(`  Text extrahiert: ${nonEmpty.length}/${pages.length} Seiten`);
 
-    // Copy ePaper PDF
-    if (epaperDir) {
-      const srcPdf = join(epaperDir, "epaper.pdf");
-      const destPdf = join(bookDir, `${baseName}.pdf`);
-      copyFileSync(srcPdf, destPdf);
-      const sizeMB = (readFileSync(srcPdf).length / 1024 / 1024).toFixed(1);
-      console.log(`  PDF kopiert: ${sizeMB} MB -> ${destPdf}`);
+          const ext = markdown ? "md" : "txt";
+          const outPath = join(bookDir, `${baseName}.${ext}`);
+          let content = "";
 
-      // Extract text from search.xml
-      const searchXml = join(epaperDir, "content", "search.xml");
-      if (existsSync(searchXml)) {
-        const pages = extractSearchText(searchXml);
-        const nonEmpty = pages.filter((p) => p.text);
-        console.log(`  Text extrahiert: ${nonEmpty.length}/${pages.length} Seiten`);
-
-        const ext = markdown ? "md" : "txt";
-        const outPath = join(bookDir, `${baseName}.${ext}`);
-        let content = "";
-
-        if (markdown) {
-          content = `# ${title}\n\n`;
-          for (const p of pages) {
-            if (!p.text) continue;
-            content += `## Seite ${p.id}\n\n${p.text}\n\n`;
+          if (markdown) {
+            content = `# ${title}\n\n`;
+            for (const p of pages) {
+              if (!p.text) continue;
+              content += `## Seite ${p.id}\n\n${p.text}\n\n`;
+            }
+          } else {
+            for (const p of pages) {
+              content += `--- Seite ${p.id} ---\n${p.text}\n\n`;
+            }
           }
+
+          writeFileSync(outPath, content, "utf8");
+          console.log(`  -> ${outPath}`);
         } else {
-          for (const p of pages) {
-            content += `--- Seite ${p.id} ---\n${p.text}\n\n`;
-          }
+          console.log("  Kein search.xml gefunden — kein Volltext verfügbar.");
         }
-
-        writeFileSync(outPath, content, "utf8");
-        console.log(`  -> ${outPath}`);
+      } else if (pageImages.length) {
+        const destPdf = join(bookDir, `${baseName}.pdf`);
+        await exportPageImages(pageImages, destPdf);
+        console.log(`  PDF aus ${pageImages.length} Seitenbildern erstellt: ${destPdf}`);
+        console.log("  Kein Volltext verfügbar; das Bilder-PDF enthält keine Textebene.");
       } else {
-        console.log("  Kein search.xml gefunden — kein Volltext verfügbar.");
+        hadErrors = true;
+        console.error(`  Weder ePaper-PDF noch Seitenbilder gefunden unter: ${dua.path}`);
       }
-    } else {
-      console.log("  Kein ePaper-Verzeichnis gefunden.");
-    }
 
-    // Export materials
-    if (!noMaterials) {
-      const epaperDirName = epaperDir ? basename(epaperDir) : "";
-      const materials = listMaterials(dua.path, epaperDirName);
+      // Export materials
+      if (!noMaterials) {
+        const epaperDirName = epaperDir ? basename(epaperDir) : "";
+        const materials = listMaterials(dua.path, epaperDirName);
 
-      // Filter out thumbnails, videos, and other non-text assets
-      const textMaterials = materials.filter((m) =>
-        m.name.endsWith(".docx") || m.name.endsWith(".xml") || m.name.endsWith(".pdf")
-      );
+        // Filter out thumbnails, videos, and other non-text assets
+        const textMaterials = materials.filter((m) =>
+          m.name.endsWith(".docx") || m.name.endsWith(".xml") || m.name.endsWith(".pdf")
+        );
 
-      if (textMaterials.length > 0) {
-        console.log(`  Materialien exportieren (${textMaterials.length} Dateien)...`);
-        const matDir = join(bookDir, "Zusatzmaterial");
-        mkdirSync(matDir, { recursive: true });
+        if (textMaterials.length > 0) {
+          console.log(`  Materialien exportieren (${textMaterials.length} Dateien)...`);
+          const matDir = join(bookDir, "Zusatzmaterial");
+          mkdirSync(matDir, { recursive: true });
 
-        let copied = 0;
-        let converted = 0;
+          let copied = 0;
+          let converted = 0;
 
-        const byCategory = {};
-        for (const m of textMaterials) {
-          (byCategory[m.category] ??= []).push(m);
-        }
+          const byCategory = {};
+          for (const m of textMaterials) {
+            (byCategory[m.category] ??= []).push(m);
+          }
 
-        for (const [cat, items] of Object.entries(byCategory)) {
-          const catDir = join(matDir, cat);
-          mkdirSync(catDir, { recursive: true });
+          for (const [cat, items] of Object.entries(byCategory)) {
+            const catDir = join(matDir, cat);
+            mkdirSync(catDir, { recursive: true });
 
-          for (const m of items) {
-            const dest = join(catDir, m.name);
-            copyFileSync(m.path, dest);
-            copied++;
+            for (const m of items) {
+              const dest = join(catDir, m.name);
+              copyFileSync(m.path, dest);
+              copied++;
 
-            if (m.name.endsWith(".docx")) {
-              const text = docxToText(m.path);
-              if (text) {
-                writeFileSync(join(catDir, m.name.replace(/\.docx$/, ".md")), text, "utf8");
-                converted++;
+              if (m.name.endsWith(".docx")) {
+                const text = docxToText(m.path);
+                if (text) {
+                  writeFileSync(join(catDir, m.name.replace(/\.docx$/, ".md")), text, "utf8");
+                  converted++;
+                } else if (text === null) {
+                  console.error(`  DOCX-Konvertierung fehlgeschlagen: ${m.name}. Originaldatei wurde kopiert.`);
+                }
+              }
+
+              if (m.name.endsWith(".xml")) {
+                const text = parseTbiXml(m.path);
+                if (text) {
+                  writeFileSync(join(catDir, m.name.replace(/\.xml$/, ".md")), text, "utf8");
+                  converted++;
+                }
               }
             }
-
-            if (m.name.endsWith(".xml")) {
-              const text = parseTbiXml(m.path);
-              if (text) {
-                writeFileSync(join(catDir, m.name.replace(/\.xml$/, ".md")), text, "utf8");
-                converted++;
-              }
-            }
           }
-        }
 
-        console.log(`  -> ${copied} Dateien kopiert, ${converted} nach Markdown konvertiert`);
+          console.log(`  -> ${copied} Dateien kopiert, ${converted} nach Markdown konvertiert`);
 
-        // Material index
-        let md = `# Zusatzmaterial — ${title}\n\n`;
-        md += `Insgesamt ${textMaterials.length} Dateien.\n\n`;
-        for (const [cat, items] of Object.entries(byCategory).sort()) {
-          md += `## ${cat} (${items.length})\n\n`;
-          for (const m of items) md += `- ${m.name}\n`;
-          md += "\n";
+          // Material index
+          let md = `# Zusatzmaterial — ${title}\n\n`;
+          md += `Insgesamt ${textMaterials.length} Dateien.\n\n`;
+          for (const [cat, items] of Object.entries(byCategory).sort()) {
+            md += `## ${cat} (${items.length})\n\n`;
+            for (const m of items) md += `- ${m.name}\n`;
+            md += "\n";
+          }
+          writeFileSync(join(bookDir, "Zusatzmaterial.md"), md, "utf8");
+        } else {
+          console.log("  Kein Zusatzmaterial gefunden.");
         }
-        writeFileSync(join(bookDir, "Zusatzmaterial.md"), md, "utf8");
-      } else {
-        console.log("  Kein Zusatzmaterial gefunden.");
       }
+    } catch (error) {
+      hadErrors = true;
+      console.error(`Fehler: ${dua.id}: ${error.message}`);
     }
   }
 
-  console.log("\nFertig.");
+  console.log(hadErrors ? "\nMit Fehlern abgeschlossen." : "\nFertig.");
+  if (hadErrors) process.exitCode = 1;
 }
 
-main();
+main().catch((error) => {
+  console.error(`Fehler: ${error.message}`);
+  process.exitCode = 1;
+});
